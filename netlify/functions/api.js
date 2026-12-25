@@ -8,7 +8,7 @@ const { Pool } = require("pg");
 
 const app = express();
 
-app.use(cors());
+const corsOptions = {   origin: [     "https://vantage-fx.github.io",     "https://vantage-fx-backend.netlify.app"   ],   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],   allowedHeaders: ["Content-Type", "Authorization"],   optionsSuccessStatus: 204 };  app.use(cors(corsOptions)); app.options("*", cors(corsOptions));
 app.use((req, res, next) => {
   if (req.url.startsWith("/api/")) {
     req.url = req.url.substring(4);
