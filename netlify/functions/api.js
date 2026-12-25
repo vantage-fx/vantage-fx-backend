@@ -6,9 +6,25 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { Pool } = require("pg");
 
+const app = express();
+
+// CORS configuration
+const corsOptions = {
+  origin: [
+    "https://vantage-fx.github.io",
+    "https://vantage-fx-backend.netlify.app"
+  ],
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+  optionsSuccessStatus: 204
+};
+
+// Middleware
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 app.use(express.json());
 
-const corsOptions = {   origin: [     "https://vantage-fx.github.io",     "https://vantage-fx-backend.netlify.app"   ],   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],   allowedHeaders: ["Content-Type", "Authorization"],   optionsSuccessStatus: 204 };  app.use(cors(corsOptions)); app.options("*", cors(corsOptions));
+// Normalize Netlify API paths
 app.use((req, res, next) => {
   if (req.url.startsWith("/api/")) {
     req.url = req.url.substring(4);
@@ -17,11 +33,14 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Database connection
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
 });
 
+// Authentication middleware
 function authenticate(req, res, next) {
   const authHeader = req.headers.authorization || "";
   const token = authHeader.startsWith("Bearer ")
@@ -29,26 +48,33 @@ function authenticate(req, res, next) {
     : "";
 
   if (!token) {
-    return res.status(401).json({ message: "Login required" });
+    return res.status(401).json({
+      message: "Login required"
+    });
   }
 
   try {
     req.auth = jwt.verify(token, process.env.JWT_SECRET);
     next();
   } catch {
-    return res.status(401).json({ message: "Invalid or expired token" });
+    return res.status(401).json({
+      message: "Invalid or expired token"
+    });
   }
 }
 
+// Demo account restriction
 function requireDemo(req, res, next) {
   if (req.auth.accountType !== "demo") {
     return res.status(403).json({
       message: "Demo account only"
     });
   }
+
   next();
 }
 
+// API home
 app.get("/", (req, res) => {
   res.json({
     name: "VANTAGE FX API",
@@ -56,24 +82,35 @@ app.get("/", (req, res) => {
   });
 });
 
+// Health check
 app.get("/health", async (req, res) => {
   try {
     await pool.query("SELECT 1");
-    res.json({ server: "online", database: "connected" });
+
+    res.json({
+      server: "online",
+      database: "connected"
+    });
   } catch (error) {
-    res.status(500).json({ database: "disconnected" });
+    console.error("Health check error:", error.message);
+
+    res.status(500).json({
+      server: "online",
+      database: "disconnected"
+    });
   }
 });
 
+// Register account
 app.post("/auth/register", async (req, res) => {
-  const {
-    name,
-    email,
-    password,
-    phone,
-    country,
-    accountType = "demo"
-  } = req.body;
+  const body = req.body || {};
+
+  const name = body.name;
+  const email = body.email;
+  const password = body.password;
+  const phone = body.phone;
+  const country = body.country;
+  const accountType = body.accountType || "demo";
 
   const fullName = String(name || "").trim();
   const normalizedEmail = String(email || "").trim().toLowerCase();
@@ -84,7 +121,7 @@ app.post("/auth/register", async (req, res) => {
     });
   }
 
-  if (password.length < 8) {
+  if (typeof password !== "string" || password.length < 8) {
     return res.status(400).json({
       message: "Password must be at least 8 characters"
     });
@@ -96,9 +133,11 @@ app.post("/auth/register", async (req, res) => {
     });
   }
 
-  const client = await pool.connect();
+  let client;
 
   try {
+    client = await pool.connect();
+
     await client.query("BEGIN");
 
     const passwordHash = await bcrypt.hash(password, 12);
@@ -106,7 +145,7 @@ app.post("/auth/register", async (req, res) => {
     const userResult = await client.query(
       `INSERT INTO users
        (full_name, email, phone, country, password_hash)
-       VALUES ($1,$2,$3,$4,$5)
+       VALUES ($1, $2, $3, $4, $5)
        RETURNING id, full_name, email`,
       [
         fullName,
@@ -120,6 +159,7 @@ app.post("/auth/register", async (req, res) => {
     const user = userResult.rows[0];
 
     const balance = accountType === "demo" ? 10000 : 0;
+
     const status = accountType === "demo"
       ? "active"
       : "pending_verification";
@@ -127,21 +167,43 @@ app.post("/auth/register", async (req, res) => {
     const accountResult = await client.query(
       `INSERT INTO trading_accounts
        (user_id, account_type, balance, status)
-       VALUES ($1,$2,$3,$4)
+       VALUES ($1, $2, $3, $4)
        RETURNING id, account_type, balance, currency, status`,
-      [user.id, accountType, balance, status]
+      [
+        user.id,
+        accountType,
+        balance,
+        status
+      ]
     );
 
     await client.query("COMMIT");
 
-    res.status(201).json({
+    return res.status(201).json({
       message: "Account created",
+      token: jwt.sign(
+        {
+          userId: user.id,
+          accountId: accountResult.rows[0].id,
+          accountType: accountType
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: "12h" }
+      ),
       user,
       account: accountResult.rows[0]
     });
 
   } catch (error) {
-    await client.query("ROLLBACK");
+    if (client) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Rollback error:", rollbackError.message);
+      }
+    }
+
+    console.error("Registration error:", error.message);
 
     if (error.code === "23505") {
       return res.status(409).json({
@@ -149,23 +211,31 @@ app.post("/auth/register", async (req, res) => {
       });
     }
 
-    res.status(500).json({
-      message: "Registration failed"
+    return res.status(500).json({
+      message: "Registration failed",
+      error: error.message
     });
+
   } finally {
-    client.release();
+    if (client) {
+      client.release();
+    }
   }
 });
 
+// Login
 app.post("/auth/login", async (req, res) => {
-  const email = String(req.body.email || "").trim().toLowerCase();
-  const password = String(req.body.password || "");
-  const accountType = String(req.body.accountType || "demo");
+  const body = req.body || {};
+
+  const email = String(body.email || "").trim().toLowerCase();
+  const password = String(body.password || "");
+  const accountType = String(body.accountType || "demo");
 
   try {
     const userResult = await pool.query(
       `SELECT id, full_name, email, password_hash
-       FROM users WHERE email = $1`,
+       FROM users
+       WHERE email = $1`,
       [email]
     );
 
@@ -221,7 +291,7 @@ app.post("/auth/login", async (req, res) => {
 
     delete user.password_hash;
 
-    res.json({
+    return res.json({
       message: "Login successful",
       token,
       user,
@@ -229,19 +299,25 @@ app.post("/auth/login", async (req, res) => {
     });
 
   } catch (error) {
-    res.status(500).json({
+    console.error("Login error:", error.message);
+
+    return res.status(500).json({
       message: "Login failed"
     });
   }
 });
 
+// Get account balance
 app.get("/account/balance", authenticate, async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT balance, currency, status
        FROM trading_accounts
        WHERE id = $1 AND user_id = $2`,
-      [req.auth.accountId, req.auth.userId]
+      [
+        req.auth.accountId,
+        req.auth.userId
+      ]
     );
 
     if (!result.rows.length) {
@@ -252,7 +328,7 @@ app.get("/account/balance", authenticate, async (req, res) => {
 
     const account = result.rows[0];
 
-    res.json({
+    return res.json({
       balance: Number(account.balance),
       equity: Number(account.balance),
       currency: account.currency,
@@ -260,21 +336,29 @@ app.get("/account/balance", authenticate, async (req, res) => {
       accountType: req.auth.accountType
     });
 
-  } catch {
-    res.status(500).json({
+  } catch (error) {
+    console.error("Balance error:", error.message);
+
+    return res.status(500).json({
       message: "Balance retrieval failed"
     });
   }
 });
 
+// Add demo funds
 app.post(
   "/account/demo/add-funds",
   authenticate,
   requireDemo,
   async (req, res) => {
-    const amount = Number(req.body.amount);
+    const body = req.body || {};
+    const amount = Number(body.amount);
 
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 10000000) {
+    if (
+      !Number.isFinite(amount) ||
+      amount <= 0 ||
+      amount > 10000000
+    ) {
       return res.status(400).json({
         message: "Invalid amount"
       });
@@ -284,9 +368,15 @@ app.post(
       const result = await pool.query(
         `UPDATE trading_accounts
          SET balance = balance + $1
-         WHERE id = $2 AND user_id = $3 AND account_type = 'demo'
+         WHERE id = $2
+         AND user_id = $3
+         AND account_type = 'demo'
          RETURNING balance, currency`,
-        [amount, req.auth.accountId, req.auth.userId]
+        [
+          amount,
+          req.auth.accountId,
+          req.auth.userId
+        ]
       );
 
       if (!result.rows.length) {
@@ -295,18 +385,21 @@ app.post(
         });
       }
 
-      res.json({
+      return res.json({
         message: "Demo funds added",
         balance: Number(result.rows[0].balance),
         currency: result.rows[0].currency
       });
 
-    } catch {
-      res.status(500).json({
+    } catch (error) {
+      console.error("Add demo funds error:", error.message);
+
+      return res.status(500).json({
         message: "Unable to add demo funds"
       });
     }
   }
 );
 
+// Netlify function handler
 module.exports.handler = serverless(app);
