@@ -8,7 +8,10 @@ const { Pool } = require("pg");
 
 const app = express();
 
-// CORS configuration
+// ========================================
+// CORS CONFIGURATION
+// ========================================
+
 const corsOptions = {
   origin: [
     "https://vantage-fx.github.io",
@@ -19,7 +22,10 @@ const corsOptions = {
   optionsSuccessStatus: 204
 };
 
-// Middleware
+// ========================================
+// MIDDLEWARE
+// ========================================
+
 app.use(cors(corsOptions));
 app.options("*", cors(corsOptions));
 app.use(express.json());
@@ -34,15 +40,22 @@ app.use((req, res, next) => {
   next();
 });
 
-// Database connection
+// ========================================
+// DATABASE CONNECTION
+// ========================================
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
 });
 
-// Authentication middleware
+// ========================================
+// AUTHENTICATION MIDDLEWARE
+// ========================================
+
 function authenticate(req, res, next) {
   const authHeader = req.headers.authorization || "";
+
   const token = authHeader.startsWith("Bearer ")
     ? authHeader.slice(7)
     : "";
@@ -74,15 +87,22 @@ function requireDemo(req, res, next) {
   next();
 }
 
-// API home
+// ========================================
+// API HOME
+// ========================================
+
 app.get("/", (req, res) => {
   res.json({
     name: "VANTAGE FX API",
-    status: "online"
+    status: "online",
+    marketData: "Twelve Data"
   });
 });
 
-// Health check
+// ========================================
+// HEALTH CHECK
+// ========================================
+
 app.get("/health", async (req, res) => {
   try {
     await pool.query("SELECT 1");
@@ -101,7 +121,10 @@ app.get("/health", async (req, res) => {
   }
 });
 
-// Register account
+// ========================================
+// REGISTER ACCOUNT
+// ========================================
+
 app.post("/auth/register", async (req, res) => {
   const body = req.body || {};
 
@@ -212,8 +235,7 @@ app.post("/auth/register", async (req, res) => {
     }
 
     return res.status(500).json({
-      message: "Registration failed",
-      error: error.message
+      message: "Registration failed"
     });
 
   } finally {
@@ -223,13 +245,22 @@ app.post("/auth/register", async (req, res) => {
   }
 });
 
-// Login
+// ========================================
+// LOGIN
+// ========================================
+
 app.post("/auth/login", async (req, res) => {
   const body = req.body || {};
 
   const email = String(body.email || "").trim().toLowerCase();
   const password = String(body.password || "");
   const accountType = String(body.accountType || "demo");
+
+  if (!["demo", "real"].includes(accountType)) {
+    return res.status(400).json({
+      message: "Invalid account type"
+    });
+  }
 
   try {
     const userResult = await pool.query(
@@ -307,7 +338,10 @@ app.post("/auth/login", async (req, res) => {
   }
 });
 
-// Get account balance
+// ========================================
+// GET ACCOUNT BALANCE
+// ========================================
+
 app.get("/account/balance", authenticate, async (req, res) => {
   try {
     const result = await pool.query(
@@ -345,7 +379,10 @@ app.get("/account/balance", authenticate, async (req, res) => {
   }
 });
 
-// Add demo funds
+// ========================================
+// ADD DEMO FUNDS
+// ========================================
+
 app.post(
   "/account/demo/add-funds",
   authenticate,
@@ -401,5 +438,190 @@ app.post(
   }
 );
 
-// Netlify function handler
+// ========================================
+// TWELVE DATA MARKET CONFIGURATION
+// ========================================
+
+// Only symbols explicitly allowed here can be requested.
+// Provider availability depends on your Twelve Data plan.
+
+const MARKET_SYMBOLS = {
+  "EUR/USD": "EUR/USD",
+  "GBP/USD": "GBP/USD",
+  "USD/JPY": "USD/JPY",
+  "USD/CHF": "USD/CHF",
+  "AUD/USD": "AUD/USD",
+  "NZD/USD": "NZD/USD",
+  "USD/CAD": "USD/CAD",
+  "EUR/GBP": "EUR/GBP",
+  "EUR/JPY": "EUR/JPY",
+  "GBP/JPY": "GBP/JPY",
+  "AUD/JPY": "AUD/JPY",
+  "CAD/JPY": "CAD/JPY",
+  "XAU/USD": "XAU/USD",
+  "XAG/USD": "XAG/USD",
+  "BTC/USD": "BTC/USD",
+  "ETH/USD": "ETH/USD"
+};
+
+const MARKET_INTERVALS = [
+  "1min",
+  "5min",
+  "15min",
+  "30min",
+  "1h",
+  "4h",
+  "1day"
+];
+
+// ========================================
+// TWELVE DATA REQUEST HELPER
+// ========================================
+
+async function twelveDataRequest(endpoint, params) {
+  const apiKey = process.env.TWELVEDATA_API_KEY;
+
+  if (!apiKey) {
+    throw new Error("Market API key is not configured");
+  }
+
+  const url = new URL(
+    `https://api.twelvedata.com/${endpoint}`
+  );
+
+  Object.entries(params).forEach(([key, value]) => {
+    url.searchParams.set(key, String(value));
+  });
+
+  // API key stays server-side and is not sent to frontend
+  url.searchParams.set("apikey", apiKey);
+
+  const response = await fetch(url.toString());
+
+  const data = await response.json();
+
+  if (!response.ok || data.status === "error" || data.code) {
+    console.error("Twelve Data response error:", data.message || data.code);
+
+    throw new Error(
+      data.message || "Market provider request failed"
+    );
+  }
+
+  return data;
+}
+
+// ========================================
+// MARKET PRICE ENDPOINT
+// GET /api/market/price?symbol=EUR/USD
+// ========================================
+
+app.get("/market/price", async (req, res) => {
+  try {
+    const symbol = String(req.query.symbol || "").toUpperCase();
+
+    const providerSymbol = MARKET_SYMBOLS[symbol];
+
+    if (!providerSymbol) {
+      return res.status(400).json({
+        message: "Unsupported market symbol",
+        supportedSymbols: Object.keys(MARKET_SYMBOLS)
+      });
+    }
+
+    const data = await twelveDataRequest("price", {
+      symbol: providerSymbol
+    });
+
+    const price = Number(data.price);
+
+    if (!Number.isFinite(price) || price <= 0) {
+      return res.status(502).json({
+        message: "Provider returned an invalid price"
+      });
+    }
+
+    return res.json({
+      symbol,
+      price,
+      source: "Twelve Data",
+      fetchedAt: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error("Market price error:", error.message);
+
+    return res.status(502).json({
+      message: "Unable to fetch market price. Check provider symbol availability and API quota."
+    });
+  }
+});
+
+// ========================================
+// MARKET TIME SERIES / CHART CANDLES
+// GET /api/market/time-series?symbol=EUR/USD&interval=15min
+// ========================================
+
+app.get("/market/time-series", async (req, res) => {
+  try {
+    const symbol = String(req.query.symbol || "").toUpperCase();
+    const interval = String(req.query.interval || "15min");
+
+    const providerSymbol = MARKET_SYMBOLS[symbol];
+
+    if (!providerSymbol) {
+      return res.status(400).json({
+        message: "Unsupported market symbol",
+        supportedSymbols: Object.keys(MARKET_SYMBOLS)
+      });
+    }
+
+    if (!MARKET_INTERVALS.includes(interval)) {
+      return res.status(400).json({
+        message: "Unsupported chart interval",
+        supportedIntervals: MARKET_INTERVALS
+      });
+    }
+
+    const data = await twelveDataRequest("time_series", {
+      symbol: providerSymbol,
+      interval,
+      outputsize: 100
+    });
+
+    if (!Array.isArray(data.values)) {
+      return res.status(502).json({
+        message: "Provider returned no chart candles"
+      });
+    }
+
+    const candles = data.values.map(candle => ({
+      time: candle.datetime,
+      open: Number(candle.open),
+      high: Number(candle.high),
+      low: Number(candle.low),
+      close: Number(candle.close)
+    }));
+
+    return res.json({
+      symbol,
+      interval,
+      candles,
+      source: "Twelve Data",
+      fetchedAt: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error("Market chart error:", error.message);
+
+    return res.status(502).json({
+      message: "Unable to fetch chart data. Check provider symbol availability and API quota."
+    });
+  }
+});
+
+// ========================================
+// NETLIFY FUNCTION HANDLER
+// ========================================
+
 module.exports.handler = serverless(app);
