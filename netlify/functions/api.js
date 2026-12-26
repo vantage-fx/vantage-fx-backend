@@ -548,11 +548,12 @@ app.get("/market/price", async (req, res) => {
       fetchedAt: new Date().toISOString()
     });
 
-  } catch (error) {
+    } catch (error) {
     console.error("Market price error:", error.message);
 
     return res.status(502).json({
-      message: "Unable to fetch market price. Check provider symbol availability and API quota."
+      message: "Market data provider error",
+      details: error.message
     });
   }
 });
